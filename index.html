@@ -81,12 +81,15 @@
                 <div>
                     <label class="block text-sm font-medium text-gray-300 mb-1">Gemini API Key</label>
                     <input type="password" id="api-key-input" placeholder="AIzaSy..." class="w-full bg-gray-900 border border-gray-600 rounded-lg px-4 py-2 text-white focus:border-green-500 focus:outline-none">
-                    <a href="https://aistudio.google.com/app/apikey" target="_blank" class="text-xs text-green-400 hover:underline">Get Free Key Here</a>
                 </div>
                 <div>
                     <label class="block text-sm font-medium text-gray-300 mb-1">Google Sheet ID</label>
                     <input type="text" id="sheet-id-input" placeholder="1BxiMvs..." class="w-full bg-gray-900 border border-gray-600 rounded-lg px-4 py-2 text-white focus:border-green-500 focus:outline-none">
-                    <p class="text-xs text-gray-500 mt-1">Make sure sheet is "Anyone with link can view"</p>
+                </div>
+                <div>
+                    <label class="block text-sm font-medium text-gray-300 mb-1">AI Model Name</label>
+                    <input type="text" id="model-id-input" value="gemini-1.5-flash-latest" placeholder="gemini-1.5-flash-latest" class="w-full bg-gray-900 border border-gray-600 rounded-lg px-4 py-2 text-white focus:border-green-500 focus:outline-none">
+                    <p class="text-xs text-gray-500 mt-1">Try: <code>gemini-1.5-flash</code> or <code>gemini-pro</code> if error occurs.</p>
                 </div>
             </div>
             <div class="p-6 border-t border-gray-700 flex justify-end gap-3">
@@ -100,7 +103,8 @@
             state: {
                 apiKey: '',
                 sheetId: '',
-                sheetData: null, // Stores the CSV content
+                modelId: 'gemini-1.5-flash-latest', // Updated Default
+                sheetData: null,
                 chats: [],
                 currentChatId: null,
                 isGenerating: false
@@ -110,17 +114,19 @@
                 const settings = JSON.parse(localStorage.getItem('sheet_ai_settings') || '{}');
                 this.state.apiKey = settings.apiKey || '';
                 this.state.sheetId = settings.sheetId || '';
+                this.state.modelId = settings.modelId || 'gemini-1.5-flash-latest';
                 
                 this.state.chats = JSON.parse(localStorage.getItem('sheet_ai_history') || '[]');
                 this.renderHistory();
 
                 document.getElementById('api-key-input').value = this.state.apiKey;
                 document.getElementById('sheet-id-input').value = this.state.sheetId;
+                document.getElementById('model-id-input').value = this.state.modelId;
 
                 if (!this.state.apiKey || !this.state.sheetId) {
                     this.toggleSettings();
                 } else {
-                    this.fetchSheetData(); // Pre-load data
+                    this.fetchSheetData();
                 }
             },
 
@@ -136,15 +142,22 @@
             async saveSettings() {
                 const key = document.getElementById('api-key-input').value.trim();
                 const sheet = document.getElementById('sheet-id-input').value.trim();
+                const model = document.getElementById('model-id-input').value.trim();
                 
-                if(!key || !sheet) return alert("Please fill both fields");
+                if(!key || !sheet) return alert("Please fill API Key and Sheet ID");
 
                 this.state.apiKey = key;
                 this.state.sheetId = sheet;
-                localStorage.setItem('sheet_ai_settings', JSON.stringify({ apiKey: key, sheetId: sheet }));
+                this.state.modelId = model;
+
+                localStorage.setItem('sheet_ai_settings', JSON.stringify({ 
+                    apiKey: key, 
+                    sheetId: sheet,
+                    modelId: model 
+                }));
                 
                 this.toggleSettings();
-                await this.fetchSheetData(); // Fetch fresh data
+                await this.fetchSheetData();
             },
 
             async fetchSheetData() {
@@ -153,23 +166,24 @@
                 
                 statusBar.classList.remove('hidden');
                 statusEl.innerText = "Fetching Google Sheet Data...";
+                statusEl.className = "text-yellow-400";
                 
                 try {
-                    // Fetch CSV export from Google Docs
                     const url = `https://docs.google.com/spreadsheets/d/${this.state.sheetId}/export?format=csv`;
                     const response = await fetch(url);
                     
-                    if (!response.ok) throw new Error("Could not fetch Sheet. Check permissions (Anyone with link).");
+                    if (!response.ok) throw new Error("Could not fetch Sheet. Make sure it's Public (Anyone with link).");
                     
                     const csvText = await response.text();
                     this.state.sheetData = csvText;
                     
                     statusEl.innerText = "Sheet Data Connected Successfully";
+                    statusEl.className = "text-green-400";
                     setTimeout(() => statusBar.classList.add('hidden'), 3000);
                     
                 } catch (e) {
                     statusEl.innerText = "Error: " + e.message;
-                    statusEl.classList.add('text-red-400');
+                    statusEl.className = "text-red-400";
                 }
             },
 
@@ -247,9 +261,16 @@
             async sendMessage() {
                 if (this.state.isGenerating || !document.getElementById('user-input').value.trim()) return;
                 
+                const toast = document.getElementById('error-toast');
+                toast.classList.add('hidden');
+
                 if (!this.state.sheetData) {
                     await this.fetchSheetData();
-                    if(!this.state.sheetData) return alert("Cannot load sheet data. Check ID and Permissions.");
+                    if(!this.state.sheetData) {
+                        toast.classList.remove('hidden');
+                        document.getElementById('error-text').innerText = "Cannot load sheet data.";
+                        return;
+                    }
                 }
 
                 const input = document.getElementById('user-input');
@@ -273,23 +294,19 @@
                 this.showLoading();
 
                 try {
-                    // CONSTRUCTING THE PROMPT WITH SHEET DATA
                     const systemPrompt = `You are a Data Analyst assistant.
                     Here is the raw data from a Google Sheet (CSV format):
-                    
                     """
                     ${this.state.sheetData}
                     """
-
                     RULES:
-                    1. Answer the user's question STRICTLY based on the data above.
-                    2. If the answer is not in the data, state clearly "Data not found in the sheet".
-                    3. Do not make up information.
-                    4. You can calculate totals, averages, and find specific rows.
+                    1. Answer based ONLY on this data.
+                    2. If the data is missing, say "Data not found".
                     `;
 
-                    // Using Google Gemini API (REST)
-                    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${this.state.apiKey}`;
+                    // Dynamic Model URL
+                    const modelName = this.state.modelId || 'gemini-1.5-flash-latest';
+                    const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${this.state.apiKey}`;
                     
                     const payload = {
                         contents: [
@@ -308,8 +325,14 @@
 
                     const data = await response.json();
                     
-                    if (data.error) throw new Error(data.error.message);
+                    if (data.error) {
+                        throw new Error(data.error.message || "API Error");
+                    }
                     
+                    if (!data.candidates || !data.candidates[0].content) {
+                        throw new Error("No response from AI. Try a different model.");
+                    }
+
                     const aiResponse = data.candidates[0].content.parts[0].text;
                     
                     this.removeLoading();
@@ -319,7 +342,9 @@
 
                 } catch (err) {
                     this.removeLoading();
-                    alert("Error: " + err.message);
+                    console.error(err);
+                    toast.classList.remove('hidden');
+                    document.getElementById('error-text').innerText = err.message;
                 } finally {
                     this.state.isGenerating = false;
                     this.scrollToBottom();
